@@ -17,12 +17,15 @@
 package org.apache.tomcat.websocket.server;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import jakarta.servlet.ServletContextEvent;
+import jakarta.servlet.ServletContextListener;
 import jakarta.websocket.CloseReason;
 import jakarta.websocket.CloseReason.CloseCode;
 import jakarta.websocket.CloseReason.CloseCodes;
@@ -37,9 +40,13 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.catalina.Context;
+import org.apache.catalina.servlets.DefaultServlet;
+import org.apache.catalina.startup.Tomcat;
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
 import org.apache.tomcat.websocket.WebSocketBaseTest;
+import org.apache.tomcat.websocket.WsSession;
 
 /**
  * Test the behavior of closing websockets under various conditions.
@@ -51,6 +58,10 @@ public class TestClose extends WebSocketBaseTest {
     // These are static because it is simpler than trying to inject them into
     // the endpoint
     private static volatile Events events;
+
+    // The server side session used by the non-responsive client test. Static
+    // for the same reason as the events above.
+    private static volatile WsSession serverSession;
 
 
     public static class Events {
@@ -109,6 +120,7 @@ public class TestClose extends WebSocketBaseTest {
     public void setUp() throws Exception {
         super.setUp();
         events = new Events();
+        serverSession = null;
     }
 
 
@@ -253,6 +265,116 @@ public class TestClose extends WebSocketBaseTest {
         events.onMessageWait.countDown();
 
         awaitOnClose(CloseCodes.CLOSED_ABNORMALLY);
+    }
+
+
+    /*
+     * A client that never sends the close message response to a close message sent by the server must not be able to
+     * keep the WebSocket connection - and the resources associated with it - open indefinitely.
+     */
+    @Test
+    public void testWsCloseWithNonResponsiveClient() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+        ctx.addApplicationListener(NonResponsiveClientEndpointConfig.class.getName());
+        ctx.addApplicationListener(WebSocketFastServerTimeout.class.getName());
+        Tomcat.addServlet(ctx, "default", new DefaultServlet());
+        ctx.addServletMappingDecoded("/", "default");
+        tomcat.start();
+
+        TesterWsClient client = new TesterWsClient("localhost", getPort());
+        client.httpUpgrade(BaseEndpointConfig.PATH);
+
+        // Triggers the server to start the WebSocket closing handshake.
+        client.sendTextMessage("Test");
+
+        // The server has started to close the session.
+        awaitLatch(events.onCloseCalled, "onClose not called");
+        Assert.assertNotNull(serverSession);
+
+        /*
+         * The client deliberately never responds to the server's close message and keeps the TCP connection open. The
+         * server must still complete the close once the session close timeout expires.
+         */
+        int count = 0;
+        while (count < 100 && !serverSession.isClosed()) {
+            Thread.sleep(100);
+            count++;
+        }
+        Assert.assertTrue("Server session was not fully closed. A client can hold the connection open indefinitely.",
+                serverSession.isClosed());
+
+        // The server must also have dropped the network connection.
+        byte[] buf = new byte[1024];
+        try {
+            while (client.read(buf) != -1) {
+                // Discard the close message sent by the server
+            }
+        } catch (SocketTimeoutException ste) {
+            Assert.fail("Server did not close the network connection to the non-responsive client");
+        } catch (IOException ioe) {
+            // A connection reset also means the server dropped the connection
+        }
+
+        client.closeSocket();
+    }
+
+
+    public static class NonResponsiveClientEndpoint {
+
+        @OnOpen
+        public void onOpen(Session session) {
+            serverSession = (WsSession) session;
+            // Set a short session close timeout (milliseconds) to keep the test quick
+            serverSession.getUserProperties()
+                    .put(org.apache.tomcat.websocket.Constants.SESSION_CLOSE_TIMEOUT_PROPERTY, Long.valueOf(2000));
+        }
+
+        @OnMessage
+        public void onMessage(Session session, String message) {
+            try {
+                // Start the WebSocket closing handshake. The test client never responds to it.
+                session.close();
+            } catch (IOException ioe) {
+                log.info("close failed", ioe);
+            }
+        }
+
+        @OnError
+        public void onError(Throwable t) {
+            log.info("onError", t);
+            events.onErrorThrowable = t;
+            events.onErrorCalled.countDown();
+        }
+
+        @OnClose
+        public void onClose(CloseReason cr) {
+            log.info("onClose: " + cr);
+            events.closeReason = cr;
+            events.onCloseCalled.countDown();
+        }
+    }
+
+
+    public static class NonResponsiveClientEndpointConfig extends BaseEndpointConfig {
+
+        @Override
+        protected Class<?> getEndpointClass() {
+            return NonResponsiveClientEndpoint.class;
+        }
+
+    }
+
+
+    public static class WebSocketFastServerTimeout implements ServletContextListener {
+
+        @Override
+        public void contextInitialized(ServletContextEvent sce) {
+            WsServerContainer container = (WsServerContainer) sce.getServletContext()
+                    .getAttribute(Constants.SERVER_CONTAINER_SERVLET_CONTEXT_ATTRIBUTE);
+            container.setProcessPeriod(0);
+        }
     }
 
 
